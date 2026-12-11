@@ -70,6 +70,64 @@ export type StatusBusca =
   | { fase: 'rodando'; segundos: number }
   | { fase: 'baixando' }
 
+/** Dados mínimos de um perfil vindos da busca por usuário do Instagram */
+export interface CandidatoBusca {
+  username: string
+  nome: string
+  bio: string
+  categoria: string
+}
+
+/** Palavras do nicho que não ajudam a reconhecer o segmento */
+const PALAVRAS_VAZIAS = new Set([
+  'loja', 'lojas', 'de', 'da', 'do', 'das', 'dos', 'e', 'em', 'para', 'com', 'a', 'o', 'as', 'os',
+])
+
+/**
+ * Ordena @usuários da busca por usuário do mais para o menos relevante e
+ * descarta os que não têm nenhuma relação com o nicho.
+ *
+ * Pontuação: +2 por palavra do nicho que aparece no nome/@/bio/categoria,
+ * +3 se algum termo da cidade/bairros aparece no nome/@/bio. Perfis sem
+ * nenhuma palavra do nicho ficam de fora (eram o ruído: celebridades,
+ * marcas globais). Se o nicho só tem palavras genéricas, não descarta nada.
+ * Empates mantêm a ordem original da Apify.
+ */
+export function ordenarPorRelevancia(
+  usernames: string[],
+  dados: Map<string, CandidatoBusca>,
+  nicho: string,
+  filtroLocal?: FiltroLocal
+): string[] {
+  const palavras = normalizar(nicho)
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 2 && !PALAVRAS_VAZIAS.has(w))
+  const termosLocal =
+    filtroLocal?.escopo === 'cidade'
+      ? filtroLocal.termos.map((t) => normalizar(t)).filter((t) => t.length > 0)
+      : []
+
+  const pontuados = usernames.map((username, ordem) => {
+    const d = dados.get(username)
+    // Sem dados da busca (não deveria ocorrer), mantém neutro e no fim
+    if (!d) return { username, ordem, nichoOk: palavras.length === 0, pontos: 0 }
+    const texto = normalizar([d.nome, d.username, d.bio, d.categoria].join(' '))
+    const acertosNicho = palavras.filter((w) => texto.includes(w)).length
+    const acertouLocal = termosLocal.some((t) => texto.includes(t))
+    return {
+      username,
+      ordem,
+      nichoOk: palavras.length === 0 || acertosNicho > 0,
+      pontos: acertosNicho * 2 + (acertouLocal ? 3 : 0),
+    }
+  })
+
+  return pontuados
+    .filter((p) => p.nichoOk)
+    .sort((a, b) => b.pontos - a.pontos || a.ordem - b.ordem)
+    .map((p) => p.username)
+}
+
 /** Erro específico de créditos esgotados na conta Apify */
 export class CreditoApifyError extends Error {
   constructor() {
@@ -158,6 +216,9 @@ export async function buscarLeadsInstagram(
   // direto pelo filtro. E @usuários da busca por usuário — passam pelo filtro.
   const confiaveis = new Set<string>()
   const doUsuario = new Set<string>()
+  // Dados que a própria busca por usuário já devolve (nome, bio, categoria),
+  // usados para ordenar os candidatos por relevância antes de gastar créditos.
+  const dadosBusca = new Map<string, CandidatoBusca>()
 
   if (metodo === 'local') {
     // Perfis marcados na página de local da cidade
@@ -185,7 +246,14 @@ export async function buscarLeadsInstagram(
     )
     for (const i of busca) {
       const u = (i.username as string) || ''
-      if (u) doUsuario.add(u)
+      if (!u || i.error) continue
+      doUsuario.add(u)
+      dadosBusca.set(u, {
+        username: u,
+        nome: (i.fullName as string) || '',
+        bio: (i.biography as string) || '',
+        categoria: (i.businessCategoryName as string) || '',
+      })
     }
 
     const tags = hashtags.map((h) => h.replace(/^#/, '').trim()).filter(Boolean)
@@ -204,10 +272,17 @@ export async function buscarLeadsInstagram(
     }
   }
 
-  // Prioriza os confiáveis e completa com os da busca por usuário, até o limite
-  const usernames = Array.from(
-    new Set([...confiaveis, ...Array.from(doUsuario).filter((u) => !confiaveis.has(u))])
-  ).slice(0, maxResultados)
+  // Prioriza os confiáveis (hashtag/local) e, entre os da busca por usuário,
+  // os mais relevantes para o nicho e a cidade. A Apify devolve primeiro perfis
+  // genéricos (sugestões de autocomplete) e deixa as empresas locais no fim da
+  // lista: cortar nos N primeiros descartava justamente os perfis certos.
+  const ordenados = ordenarPorRelevancia(
+    Array.from(doUsuario).filter((u) => !confiaveis.has(u)),
+    dadosBusca,
+    nicho,
+    filtroLocal
+  )
+  const usernames = Array.from(new Set([...confiaveis, ...ordenados])).slice(0, maxResultados)
 
   if (usernames.length === 0) return []
 
